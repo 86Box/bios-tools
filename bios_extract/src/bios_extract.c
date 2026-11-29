@@ -295,6 +295,10 @@ int main(int argc, char *argv[])
 		return len ? 0 : 1;
 	}
 
+	/* Check for IBM ThinkPad module structure. */
+	if (IBMThinkPadExtract(BIOSImage, FileLength))
+		return 0;
+
 	/* Bruteforce Intel AMI Color fork LH5. */
 	unsigned char *tempbuf = NULL;
 	Offset2 = 1;

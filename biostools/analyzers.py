@@ -1141,7 +1141,7 @@ class BonusAnalyzer(Analyzer):
 		self._adaptec_pattern = re.compile(b'''Adaptec (?:BIOS:([\\x20-\\x7E]+)|([\\x20-\\x7E]+?)(?: SCSI)? BIOS )''')
 		self._dmi_bios_pattern = re.compile(b'''\\x00([\\x12-\\xFF])''')
 		self._dmi_system_pattern = re.compile(b'''\\x01([\\x08\\x19\\x1B])''')
-		self._dmi_baseboard_pattern = re.compile(b'''\\x02([\\x08-\\xFF])''')
+		self._dmi_baseboard_pattern = re.compile(b'''\\x02([\\x08-\\x3F])''') # 0x0F + 2 bytes per contained object handle; anything longer is bogus (IBM ThinkPad 380Z)
 		self._dmi_processor_pattern = re.compile(b'''\\x04([\\x1A-\\x30])''') # non-standard length 0x20 (ASUS CUV4X-LS, Supermicro S2DGE)
 		self._dmi_strings_pattern = re.compile(b'''(?:[\\x20-\\x7E]{1,255}\\x00){1,255}\\x00''')
 		self._dmi_date_pattern = re.compile('''[0-9]{2}/[0-9]{2}/[0-9]{2}(?:[0-9]{2})?$''')
@@ -1944,9 +1944,13 @@ class IBMSurePathAnalyzer(Analyzer):
 		# Extract BIOS ID string from the VPD area if present.
 		match = self._vpd_pattern.search(file_data)
 		if match:
-			# Later compressed SurePath provides no version clues.
+			# Later compressed SurePath provides no version clues. ThinkPad BIOSes
+			# share the VPD format, and are identified by bios_extract's modules.
 			if not self.version:
-				self.version = 'SurePath'
+				if os.path.isdir(file_path) and len([file_name for file_name in os.listdir(file_path) if file_name[:6] == 'ibmtp_']) > 0:
+					self.version = 'ThinkPad'
+				else:
+					self.version = 'SurePath'
 
 			# Extract string.
 			id_string = match.group(1)

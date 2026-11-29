@@ -77,4 +77,6 @@ Bool SystemSoftExtract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
 Bool LdbExtract(unsigned char *BIOSImage, int BIOSLength, int BIOSOffset,
 		uint32_t Offset1, uint32_t Offset2);
 
+Bool IBMThinkPadExtract(unsigned char *BIOSImage, int BIOSLength);
+
 #endif				/* BIOS_EXTRACT_H */
