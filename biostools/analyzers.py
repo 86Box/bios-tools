@@ -2331,7 +2331,8 @@ class PhoenixAnalyzer(Analyzer):
 
 		# "Phoenix ROM BIOS" (Dell Latitude CP/CPI)
 		# No Phoenix copyrights, fallback to NuBIOS (Gateway Solo 2500, AST Advantage! 4075P)
-		self._phoenix_pattern = re.compile(b'''Phoenix (?:Technologies Ltd|Software Associates|Compatibility Corp|ROM BIOS)|PPhhooeenniixx  TTeecchhnnoollooggiieess|\\x00IBM AT Compatible Phoenix NuBIOS''')
+		# "Compatibility Software (C)Copyright 1985, 1986, 1987 Phoenix Technologies, Ltd." (HP OmniBook 425)
+		self._phoenix_pattern = re.compile(b'''Phoenix (?:Technologies Ltd|Software Associates|Compatibility Corp|ROM BIOS)|PPhhooeenniixx  TTeecchhnnoollooggiieess|\\x00IBM AT Compatible Phoenix NuBIOS|Compatibility Software \\(C\\)Copyright [0-9, ]+ Phoenix Technologies, Ltd\\.''')
 		self._ignore_pattern = re.compile(b'''search=f000,0,ffff,S,"|\\x00\\xC3\\x82as Ltd. de Phoenix del \\xC2\\x83 de Tecnolog\\xC3\\x83\\x00''')
 		self._bcpsegment_pattern = re.compile(b'''BCPSEGMENT''')
 		self._valid_id_pattern = re.compile(b'''[\\x20-\\x7E][\\x00\\x20-\\x7E]{7,}''')
@@ -2375,6 +2376,7 @@ class PhoenixAnalyzer(Analyzer):
 		self._dell_version_pattern = re.compile(b'''(?:BIOS [Vv]ersion(?!  =):?|(?:80[0-9]{2,3}|Phoenix) ROM BIOS PLUS Version [^\\s]+) ([A-Z0-9\\.]+)''')
 		self._dell_version_code_pattern = re.compile(b'''([A-Z][0-9]{2})''')
 		self._hp_pattern = re.compile(b'''([\\x21-\\x7E]+ [\\x21-\\x7E]+) \\(C\\)Copyright 1985-.... Hewlett-Packard Company, All Rights Reserved[\\x20-\\x7E]+''')
+		self._hp_omnibook_pattern = re.compile('''^ROM BIOS \\(c\\) Copyright Hewlett-Packard [0-9\\-]+$''')
 		# Versa 2000
 		self._nec_signon_pattern = re.compile(b'''\\xE9[\\x00-\\xFF]{2}(NEC Corporation\\x0D\\x0A[\\x0D\\x0A\\x20-\\x7E]*)''')
 		# "All Rights Reserved\r\n\n\x00\xF4\x01" (Xx86)
@@ -3561,6 +3563,17 @@ class PhoenixAnalyzer(Analyzer):
 									if version_index > -1:
 										self.signon = version_string[version_index:].strip()
 										version_string = version_string[:version_index]
+								elif self._hp_omnibook_pattern.match(version_string.split('\n')[0].strip()):
+									# HP OmniBook, with the model and version on the last line.
+									self.version = 'HP'
+									lines = [line.strip() for line in version_string.replace('\r', '\n').split('\n') if line.strip()]
+									if len(lines) > 2:
+										self.signon = lines[-1]
+										version_string = '\n'.join(lines[:-1])
+									self.debug_print('HP OmniBook sign-on:', repr(self.signon))
+
+									# Look for entrypoint dates.
+									NoInfoAnalyzer.get_entrypoint_dates(self, file_data)
 								else:
 									# Assume Tandy as a catch-all.
 									self.version = 'Tandy'
