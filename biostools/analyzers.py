@@ -2222,6 +2222,104 @@ class MylexAnalyzer(Analyzer):
 		return True
 
 
+class NECAnalyzer(Analyzer):
+	"""NEC PC-98 series system and expansion board BIOSes."""
+
+	def __init__(self, *args, **kwargs):
+		super().__init__('NEC', *args, **kwargs)
+
+		# Reset vectors at the end of each 32 KB bank. The ITF (Initial Test Firmware) runs
+		# first, and its vector is followed by a BCD date in MM DD YY format.
+		self._itf_pattern = re.compile(b'''\\xEA\\x00[\\x00\\x40]\\x00\\xF8''')
+		self._bios_pattern = re.compile(b'''\\xEA\\x00\\x00\\x80\\xFD''')
+		self._date_pattern = re.compile(b'''([\\x01-\\x09\\x10-\\x12])([\\x01-\\x09\\x10-\\x19\\x20-\\x29\\x30\\x31])([\\x80-\\x89\\x90-\\x99\\x00-\\x09])''')
+		self._revision_pattern = re.compile(b'''[0-9]\\.[0-9]{2}''')
+
+		self._basic_pattern = re.compile(b'''NEC (N-88 BASIC\\(86\\) version [0-9\\.]+)''')
+
+		# Expansion board ROM header: three entry points, 55 AA and a type byte.
+		self._board_pattern = re.compile(b'''(?:\\xCB\\x90\\x90|\\xE9[\\x00-\\xFF]{2}|\\xEB[\\x00-\\xFF]\\x90){3}\\x55\\xAA([\\x02\\x09\\x2A])''')
+		self._board_types = {
+			0x02: 'SCSI BIOS',
+			0x09: 'SASI BIOS',
+			0x2a: 'IDE BIOS',
+		}
+		self._sound_pattern = re.compile(b'''(Sound|Music) buffer overflow[\\x00-\\xFF]{1,8}(?:Sound|Music) buffer not allocated''')
+		self._pnp_pattern = re.compile(b'''\\x0A\\x10[\\x00-\\xFF]\\x82([\\x05-\\x40])\\x00NEC ''') # PnP version and ANSI identifier tags
+
+	def can_handle(self, file_path, file_data, header_data):
+		# Look for system BIOS banks.
+		found = False
+		for bank_offset in range(0, len(file_data) - 0x7fff, 0x8000):
+			vector_offset = bank_offset + 0x7ff0
+			if self._bios_pattern.match(file_data, vector_offset):
+				found = True
+				continue
+			elif not self._itf_pattern.match(file_data, vector_offset):
+				continue
+
+			# Extract the date, which is located halfway through the bank on newer BIOSes. (PC-9801BX4)
+			date_match = self._date_pattern.match(file_data, vector_offset + 5)
+			info_offset = vector_offset
+			if not date_match:
+				info_offset = bank_offset + 0x3ff0
+				date_match = self._date_pattern.match(file_data, info_offset)
+				if not date_match:
+					continue
+			found = True
+
+			# Take this bank's information if it's newer than any previously-found one.
+			date = '/'.join(format(x[0], '02x') for x in date_match.groups())
+			if not self.string or util.date_gt(date, self.string, util.date_pattern_mmddyy):
+				self.string = date
+
+				# Extract the revision displayed by later BIOSes.
+				match = self._revision_pattern.match(file_data, info_offset - 0x10)
+				self.version = match and match.group(0).decode('cp437', 'ignore') or ''
+
+		if found:
+			# Determine the series through the PC-9821 identifier at F8E8:0000.
+			self.signon = 'PC-9800 Series'
+			for bank_offset in range(0, len(file_data) - 0x7fff, 0x8000):
+				if self._bios_pattern.match(file_data, bank_offset + 0x7ff0) and file_data[bank_offset + 0xe80:bank_offset + 0xe82] == b'\x98\x21':
+					self.signon = 'PC-9821 Series'
+					break
+		else:
+			# Look for a BASIC ROM.
+			match = self._basic_pattern.search(file_data)
+			if match:
+				self.signon = match.group(1).decode('cp437', 'ignore')
+			else:
+				# Look for an expansion board ROM.
+				self.signon = self._get_board_name(file_data)
+				if not self.signon:
+					return False
+
+		if not self.version:
+			self.version = '?'
+
+		return True
+
+	def _get_board_name(self, file_data):
+		"""Return the name of an expansion board ROM, or None if this is not one."""
+		# Plug and Play identifier. (PC-9801-118)
+		match = self._pnp_pattern.search(file_data)
+		if match:
+			name_offset = match.end(1) + 1
+			return file_data[name_offset:name_offset + match.group(1)[0]].decode('shift_jis', 'ignore').replace('NEC ', '', 1)
+
+		# Disk BIOS header. These may be mirrored or banked.
+		for offset in range(0, len(file_data), 0x1000):
+			match = self._board_pattern.match(file_data, offset)
+			if match:
+				return self._board_types[match.group(1)[0]]
+
+		# Sound BIOS error messages.
+		match = self._sound_pattern.search(file_data)
+		if match:
+			return match.group(1).decode('cp437', 'ignore') + ' BIOS'
+
+
 class OlivettiAnalyzer(Analyzer):
 	def __init__(self, *args, **kwargs):
 		super().__init__('Olivetti', *args, **kwargs)

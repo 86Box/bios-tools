@@ -2908,7 +2908,11 @@ class InterleaveExtractor(Extractor):
 			b'Copyright SANYO Electric Co.', # Sanyo
 			b'COPR. NCR CORP.', # NCR (CDI)
 			b'TULIP COMPUTERS', # Tulip
-			b'The following POST errors have been ' # Acer
+			b'The following POST errors have been ', # Acer
+			b'Copyright (C) 1983 by NEC Corporation', # NEC PC-98 (BASIC)
+			b'GRAPHICS VIDEO RAM ERROR', # NEC PC-98 (system)
+			b'Copyright (C) NEC Corporation', # NEC PC-98 (SCSI)
+			b'Music buffer overflow' # NEC PC-98 (music)
 		]
 
 		# Complementary name tokens used to pair parts when there are multiple
@@ -2936,6 +2940,19 @@ class InterleaveExtractor(Extractor):
 						return candidate_names[swapped_name]
 		return None
 
+	def _ranked_candidate(self, file_name, peers, candidates):
+		"""Return the candidate in the same position as this file, if there are multiple
+		   parts of each kind whose names only differ by number. (NEC PC-9801VX with
+		   1+5 and 2+6 pairs) peers must contain this file's name."""
+		number_key = lambda x: [int(number) for number in re.findall('''[0-9]+''', x)]
+		template_key = lambda x: re.sub('''[0-9]+''', '#', x.lower())
+		template = template_key(file_name)
+		peers = sorted((peer for peer in peers if template_key(peer) == template), key=number_key)
+		candidates = sorted((candidate for candidate in candidates if template_key(candidate) == template), key=number_key)
+		if len(peers) > 1 and len(peers) == len(candidates):
+			return candidates[peers.index(file_name)]
+		return None
+
 	def extract(self, file_path, file_header, dest_dir, dest_dir_0):
 		# Stop if this was already deinterleaved.
 		dir_path, file_name = os.path.split(file_path)
@@ -2953,11 +2970,13 @@ class InterleaveExtractor(Extractor):
 			# Go through sets.
 			for counterpart_set in part_set:
 				# Go through strings.
-				for string in counterpart_set:
+				for string_index, string in enumerate(counterpart_set):
 					# Check if the string is present.
 					if string in file_header:
 						# Generate new string set list without this set.
 						counterpart_string_sets = [new_set for new_set in part_set if new_set != counterpart_set]
+						file_string = string
+						file_string_index = string_index
 						break
 
 				# Stop if a set was found.
@@ -2984,6 +3003,8 @@ class InterleaveExtractor(Extractor):
 		for counterpart_string_set in counterpart_string_sets:
 			# Try to find this file's counterpart in the directory.
 			counterpart_candidates = []
+			same_string_candidates = []
+			peers = [file_name]
 			file_size = os.path.getsize(file_path)
 			for file_in_dir in dir_files:
 				# Skip seen files.
@@ -3005,8 +3026,13 @@ class InterleaveExtractor(Extractor):
 				if not file_in_dir_data:
 					continue
 
+				# Take note of files containing the same part of the string as this one.
+				if file_string in file_in_dir_data:
+					peers.append(file_in_dir)
+
 				# Determine if this is a counterpart.
 				counterpart = False
+				same_string = counterpart_string_set[file_string_index] in file_in_dir_data
 				for string in counterpart_string_set:
 					if string in file_in_dir_data:
 						counterpart = True
@@ -3019,12 +3045,19 @@ class InterleaveExtractor(Extractor):
 
 				# Add to the list of candidates.
 				counterpart_candidates.append(file_in_dir)
+				if same_string:
+					same_string_candidates.append(file_in_dir)
+
+			# Prefer candidates which complete the same string found on this file, as
+			# there may be more than one pair of parts with different contents.
+			if same_string_candidates:
+				counterpart_candidates = same_string_candidates
 
 			# Find the closest counterpart candidate to this file, preferring one
 			# with a complementary name, and stop if no counterpart was found.
 			counterpart_candidate = None
 			if len(counterpart_string_sets) == 1:
-				counterpart_candidate = self._complementary_candidate(file_name, counterpart_candidates)
+				counterpart_candidate = self._complementary_candidate(file_name, counterpart_candidates) or self._ranked_candidate(file_name, peers, counterpart_candidates)
 			if not counterpart_candidate:
 				counterpart_candidate = util.closest_prefix(file_name, counterpart_candidates, lambda x: util.remove_extension(x).lower())
 			if not counterpart_candidate:
@@ -3124,6 +3157,59 @@ class MBRUnsafeExtractor(MBRSafeExtractor):
 	def _is_mbr(self, file_header):
 		# Anything goes over here.
 		return True
+
+
+class NECBankExtractor(Extractor):
+	"""Join NEC PC-98 BIOS banks dumped by the GETITF98 tool."""
+
+	def __init__(self, *args, **kwargs):
+		super().__init__(*args, **kwargs)
+
+		self._bank_pattern = re.compile('''(pc98bank)[0-7](\\.bin)$''', re.I)
+
+	def extract(self, file_path, file_header, dest_dir, dest_dir_0):
+		# Check file name.
+		dir_path, file_name = os.path.split(file_path)
+		match = self._bank_pattern.match(file_name)
+		if not match:
+			return False
+
+		# Acquire the multi-file lock.
+		self.multifile_lock_acquire(file_path)
+
+		# Look for all 8 banks, each one being 32 KB.
+		dir_files = {dir_file.lower(): dir_file for dir_file in os.listdir(dir_path)}
+		bank_paths = []
+		for bank in range(8):
+			bank_name = dir_files.get('pc98bank{0}.bin'.format(bank), None)
+			if not bank_name:
+				return False
+			bank_path = os.path.join(dir_path, bank_name)
+			if os.path.getsize(bank_path) != 32768:
+				return False
+			bank_paths.append(bank_path)
+
+		# Create destination directory and stop if it couldn't be created.
+		if not util.try_makedirs(dest_dir):
+			return True
+
+		# Join all banks together.
+		with open(os.path.join(dest_dir, match.group(1) + 's' + match.group(2)), 'wb') as out_f:
+			for bank_path in bank_paths:
+				with open(bank_path, 'rb') as in_f:
+					out_f.write(in_f.read())
+
+		# Create dummy header file on the destination directory.
+		open(os.path.join(dest_dir, ':header:'), 'wb').close()
+
+		# Remove bank files.
+		for bank_path in bank_paths:
+			try:
+				os.remove(bank_path)
+			except:
+				pass
+
+		return dest_dir
 
 
 class OCFExtractor(Extractor):

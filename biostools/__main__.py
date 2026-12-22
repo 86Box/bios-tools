@@ -135,6 +135,7 @@ def extract_process(queue, abort_flag, multifile_lock, dir_number_path, next_dir
 		extractors.OCFExtractor(),
 		extractors.OMFExtractor(),
 		extractors.TrimondExtractor(),
+		extractors.NECBankExtractor(),
 		extractors.InterleaveExtractor(),
 	]
 	if not options['unpack-only']:
@@ -598,6 +599,7 @@ def analyze_process(queue, formatter, scan_base, options):
 		analyzers.KiselevAnalyzer(),
 		analyzers.KoehlmannAnalyzer(),
 		analyzers.MylexAnalyzer(),
+		analyzers.NECAnalyzer(),
 		analyzers.OlivettiAnalyzer(),
 		analyzers.PattersonAnalyzer(),
 		analyzers.PhilipsAnalyzer(),
