@@ -3278,8 +3278,17 @@ class PEExtractor(ArchiveExtractor):
 			b'''(?P<aopen>AOpen FLASH ROM Utility R)|''' # AOpen (AP61)
 			b'''Micro Firmware, Incorporated \\* |''' # Micro Firmware (Intel Monsoon surfaced so far)
 			b'''(?P<asus>ASUS Floppy Image Self-Extrator\\.)|''' # ASUS floppy self-extractor (P4VP-MX)
-			b'''(?P<biofile>BIOFILE\\x00[\\x21-\\x7E][\\x20-\\x7E]{0,14}\\x00)''' # Dell flasher with embedded Intel BIOS files (Dimension Pxxxv)
+			b'''(?P<biofile>BIOFILE\\x00[\\x21-\\x7E][\\x20-\\x7E]{0,14}\\x00)|''' # Dell flasher with embedded Intel BIOS files (Dimension Pxxxv)
+			b'''(?P<dellaward>\\$DELL_UPDATE\\$\\x00)|''' # Dell flasher with embedded Award BIOS (OptiPlex 740)
+			b'''(?P<creative>TbnCboEbn\\x00)''' # Creative flasher with embedded video BIOS (3D Blaster Savage4, Riva 128)
 		)
+
+		# Award reset vector at the end of the ROMs embedded into Dell flashers.
+		self._dell_award_end_pattern = re.compile(b'''\\xEA\\x5B\\xE0\\x00\\xF0\\*MRB\\*[\\x00-\\xFF]{6}''')
+
+		# Encrypted zlib headers on Creative flashers.
+		self._creative_key = bytes((x - 1) | 0x80 for x in b'TbnCboEbn') # obfuscated in the executable as well
+		self._creative_zlib_pattern = re.compile(b'''\\xAB[\\x3B\\x7D\\xBF\\xE0]''') # 78 (DA|9C|5E|01)
 
 	def extract(self, file_path, file_header, dest_dir, dest_dir_0):
 		# Determine if this is a PE/MZ.
@@ -3403,6 +3412,52 @@ class PEExtractor(ArchiveExtractor):
 				if next_name[-4:].lower() == '.bi1':
 					entry[0] = next_name[:-4] + '.BIO'
 
+		return self._write_files(file_path, dest_dir, files)
+
+	def _extract_dell_award(self, file_path, file_header, dest_dir, start_offset):
+		# Locate embedded ROMs. There can be more than one, for different flash
+		# chip sizes, with no table and flasher components between them.
+		files = []
+		for match in self._dell_award_end_pattern.finditer(file_header, start_offset):
+			# The ROM is the largest power of two fitting between the previous one and the reset vector.
+			end_offset = match.end(0)
+			rom_size = 1 << math.floor(math.log2(end_offset - start_offset))
+			start_offset = end_offset
+			if rom_size < 131072:
+				continue
+			self.debug_print('Dell Award ROM with', rom_size, 'bytes at', hex(end_offset - rom_size))
+			name = 'flashtool_{0}k.bin'.format(rom_size >> 10)
+			if any(name == entry[0] for entry in files): # same size as another ROM
+				name = 'flashtool_{0}k_{1:x}.bin'.format(rom_size >> 10, end_offset - rom_size)
+			files.append([name, file_header[end_offset - rom_size:end_offset]])
+
+		# Stop if no ROMs were found.
+		if not files:
+			return False
+
+		return self._write_files(file_path, dest_dir, files)
+
+	def _extract_creative(self, file_path, file_header, dest_dir):
+		# Look for the ROM: 32-bit size, zlib data XORed with the key.
+		for match in self._creative_zlib_pattern.finditer(file_header, 4):
+			offset = match.start(0)
+			size, = struct.unpack('<I', file_header[offset - 4:offset])
+			data = file_header[offset:offset + size]
+			if size < 1024 or len(data) != size:
+				continue
+
+			# Decrypt and decompress ROM.
+			try:
+				data = zlib.decompress(bytes(x ^ self._creative_key[i % len(self._creative_key)] for i, x in enumerate(data)))
+			except zlib.error:
+				continue
+			self.debug_print('Creative ROM with', len(data), 'bytes at', hex(offset))
+
+			return self._write_files(file_path, dest_dir, [['flashtool.bin', data]])
+
+		return False
+
+	def _write_files(self, file_path, dest_dir, files):
 		# Create destination directory and stop if it couldn't be created.
 		if not util.try_makedirs(dest_dir):
 			return True
@@ -3425,6 +3480,10 @@ class PEExtractor(ArchiveExtractor):
 		# Extract embedded files in BIOFILE records.
 		if match.group('biofile'):
 			return self._extract_biofile(file_path, file_header, dest_dir)
+		elif match.group('dellaward'):
+			return self._extract_dell_award(file_path, file_header, dest_dir, match.end(0))
+		elif match.group('creative'):
+			return self._extract_creative(file_path, file_header, dest_dir)
 
 		# Determine embedded ROM start and end offsets.
 		dest_file_name = 'flashtool.bin'
@@ -3835,7 +3894,16 @@ class VMExtractor(PEExtractor):
 			b'''(?P<arcmanager>Arcmanager \\(C\\) FUJITSU DEVICES INC\\.)|''' # Fujitsu (extracts to the current directory)
 			b'''(?P<dell>Intel Flash Memory Update Utility|DELLXBIOS[\\x00-\\xFF]+;C_FILE_INFO)[\\x00-\\xFF]+<<NMSG>>''' # Dell in-house
 		)
-		self._rompaq_pattern = re.compile(b'''[\\x00-\\xFF]{12}[A-Z0-9]{7}\\x00[0-9]{2}/[0-9]{2}/[0-9]{2}\\x00''')
+		self._rompaq_pattern = re.compile(b'''[\\x00-\\xFF]{12}[A-Z0-9]{7}\\x00[0-9]{2}/[0-9]{2}/[0-9A-Z]{2}\\x00''')
+
+		# Softpaq trailer entry for a floppy image: name, extension, unknown,
+		# uncompressed size, compressed size, unknown, offset.
+		self._softpaq_image_pattern = re.compile(b'''IMAGE[0-9]\\x00{3}\\.IMG\\x00[\\x00-\\xFF]{10}([\\x00-\\xFF]{4})([\\x00-\\xFF]{4})[\\x00-\\xFF]{2}([\\x00-\\xFF]{4})''')
+
+		# PKWARE Data Compression Library length and distance code tables.
+		self._implode_length_codes = self._make_implode_codes((2, 35, 36, 53, 38, 23))
+		self._implode_distance_codes = self._make_implode_codes((2, 20, 53, 230, 247, 151, 248))
+		self._implode_lengths = tuple(zip((3, 2, 4, 5, 6, 7, 8, 9, 10, 12, 16, 24, 40, 72, 136, 264), (0, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8)))
 
 		# /dev/null handle for suppressing output.
 		self._devnull = open(os.devnull, 'wb')
@@ -3978,8 +4046,117 @@ class VMExtractor(PEExtractor):
 		except:
 			pass
 
+	def _make_implode_codes(self, lengths):
+		# Expand run-length encoded code lengths.
+		code_lengths = []
+		for x in lengths:
+			code_lengths += [x & 15] * ((x >> 4) + 1)
+
+		# Assign canonical Huffman codes, which are stored inverted.
+		codes = {}
+		code = 0
+		for length in range(1, max(code_lengths) + 1):
+			for symbol, symbol_length in enumerate(code_lengths):
+				if symbol_length == length:
+					codes[(length, code ^ ((1 << length) - 1))] = symbol
+					code += 1
+			code <<= 1
+		return codes
+
+	def _explode(self, data, max_size):
+		"""Decompress PKWARE Data Compression Library data with uncoded literals."""
+
+		# Check header.
+		if len(data) < 4 or data[0] != 0 or data[1] not in (4, 5, 6):
+			return None
+		distance_bits = data[1]
+
+		pos = 2
+		bit_buf = bit_count = 0
+		def read_bits(count):
+			nonlocal pos, bit_buf, bit_count
+			while bit_count < count:
+				bit_buf |= data[pos] << bit_count # IndexError if out of data
+				pos += 1
+				bit_count += 8
+			ret = bit_buf & ((1 << count) - 1)
+			bit_buf >>= count
+			bit_count -= count
+			return ret
+
+		def read_code(codes):
+			code = 0
+			for length in range(1, 9):
+				code = (code << 1) | read_bits(1)
+				symbol = codes.get((length, code))
+				if symbol is not None:
+					return symbol
+			raise ValueError('invalid code')
+
+		output = bytearray()
+		try:
+			while len(output) <= max_size:
+				# Handle literal.
+				if not read_bits(1):
+					output.append(read_bits(8))
+					continue
+
+				# Read length, and stop if this is the end marker.
+				length, extra_bits = self._implode_lengths[read_code(self._implode_length_codes)]
+				length += read_bits(extra_bits)
+				if length == 519:
+					return bytes(output)
+
+				# Read distance.
+				extra_bits = 2 if length == 2 else distance_bits
+				distance = (read_code(self._implode_distance_codes) << extra_bits) + 1
+				distance += read_bits(extra_bits)
+				if distance > len(output):
+					break
+
+				# Copy data, which can overlap.
+				start = len(output) - distance
+				chunk = output[start:start + length]
+				output += (chunk * (length // len(chunk) + 1))[:length]
+		except (IndexError, ValueError):
+			pass
+		return None
+
+	def _read_softpaq_images(self, file_path):
+		"""Read floppy images directly from a Compaq Softpaq."""
+		data = util.read_complement(file_path)
+
+		images = []
+		for match in self._softpaq_image_pattern.finditer(data, max(len(data) - 4096, 0)):
+			image_size, comp_size, offset = (struct.unpack('<I', x)[0] for x in match.groups())
+			if offset + comp_size > match.start(0):
+				return []
+			image = self._explode(data[offset:offset + comp_size], image_size)
+			if not image or len(image) != image_size:
+				self.debug_print('Softpaq image decompression failed at', hex(offset))
+				return []
+			images.append(image)
+		return images
+
 	def _extract_floppy(self, file_path, file_header, dest_dir, dest_dir_0, *, match):
 		"""Extract DOS-based floppy self-extractors."""
+
+		# Read Compaq Softpaq images directly if possible. The self-extractor is
+		# not reliable: it may leave the floppy's last cylinders unwritten. (SP1517)
+		if match.group('softpaq'):
+			images = self._read_softpaq_images(file_path)
+			if images:
+				self.debug_print('Read', len(images), 'Softpaq images directly')
+
+				# Leave any additional images for other extractors to process.
+				for i, image in enumerate(images[1:]):
+					with open(os.path.join(dest_dir, 'IMAGE{0}.IMG'.format(i + 2)), 'wb') as f:
+						f.write(image)
+
+				image_path = os.path.join(dest_dir, util.random_name(8) + '.img')
+				with open(image_path, 'wb') as f:
+					f.write(images[0])
+				return self._finish_floppy(file_path, dest_dir, image_path)
 
 		# Only support 1.44 MB floppies for now.
 		floppy_media = 'floppy.144'
@@ -4080,6 +4257,9 @@ class VMExtractor(PEExtractor):
 		# Remove temporary files.
 		util.remove_all(temp_files)
 
+		return self._finish_floppy(file_path, dest_dir, image_path)
+
+	def _finish_floppy(self, file_path, dest_dir, image_path):
 		# Extract image as an archive.
 		ret = self._extract_archive(image_path, dest_dir, remove=False)
 		if type(ret) == str and len(os.listdir(dest_dir)) > 1:
